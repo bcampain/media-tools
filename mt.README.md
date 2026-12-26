@@ -236,6 +236,19 @@ For single-file movie/clip targets, normalize and promote receive the staging **
 
 Note: rc=3 from handbrake/normalize means some files were processed but others failed. With `--stop-on-error` (default), this halts the pipeline. rc=4/5 from promote are always fatal.
 
+**Stopping and resuming**
+
+HandBrake encodes to `<name>.norm.mp4.tmp.mp4` and the file is renamed to `<name>.norm.mp4` only once it's finished, so a stopped run never leaves a partial file that looks complete. `--resume` or `--resume-from <run id>` keeps finished files and encodes the interrupted one again.
+
+**Per-file details in the run manifest**
+
+Each file in `/logs/runs/<run id>.json` can also have:
+
+- `error`: why it failed, taken from HandBrake's or ffmpeg's own output
+- `input_bytes` and `output_bytes`: its size before and after encoding (handbrake step only)
+
+Fields that don't apply are left out, so anything reading a manifest should treat them as optional.
+
 Stop-on-error (default)
 
 If any step returns a non-zero exit code:

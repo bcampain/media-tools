@@ -141,7 +141,11 @@ public class NativePromoteRunner(IDiscordNotifier discord) : IPromoteRunner
             {
                 log.Error($"[promote]   FAILED(mkdir): {outputDir} ({ex.Message})");
                 failedCount++;
-                jobs[i] = jobs[i] with { Status = StepStatus.Failed, CompletedAt = DateTime.UtcNow, ExitCode = 1 };
+                jobs[i] = jobs[i] with
+                {
+                    Status = StepStatus.Failed, CompletedAt = DateTime.UtcNow, ExitCode = 1,
+                    Error  = $"Cannot create output directory: {ex.Message}"
+                };
                 ReportProgress(onProgress, jobs, currentFile: null);
                 continue;
             }
@@ -157,12 +161,12 @@ public class NativePromoteRunner(IDiscordNotifier discord) : IPromoteRunner
                 continue;
             }
 
-            var rc = CopyToLibrary(job.InputPath, job.OutputPath, log);
+            var (rc, error) = CopyToLibrary(job.InputPath, job.OutputPath, log);
 
             if (rc != 0)
             {
                 failedCount++;
-                jobs[i] = jobs[i] with { Status = StepStatus.Failed, CompletedAt = DateTime.UtcNow, ExitCode = rc };
+                jobs[i] = jobs[i] with { Status = StepStatus.Failed, CompletedAt = DateTime.UtcNow, ExitCode = rc, Error = error };
                 ReportProgress(onProgress, jobs, currentFile: null);
                 continue;
             }
@@ -256,20 +260,20 @@ public class NativePromoteRunner(IDiscordNotifier discord) : IPromoteRunner
             .OrderBy(f => f, StringComparer.Ordinal)
             .ToList();
 
-    private static int CopyToLibrary(string src, string dest, ILogSink log)
+    private static (int ExitCode, string? Error) CopyToLibrary(string src, string dest, ILogSink log)
     {
         var tmp = $"{dest}.tmp.{Environment.ProcessId}";
         try
         {
             File.Copy(src, tmp, overwrite: true);
             File.Move(tmp, dest, overwrite: true);
-            return 0;
+            return (0, null);
         }
         catch (Exception ex)
         {
             TryDelete(tmp);
             log.Error($"[promote]   FAILED(copy): {src} -> {dest} ({ex.Message})");
-            return 1;
+            return (1, $"Copy failed: {ex.Message}");
         }
     }
 

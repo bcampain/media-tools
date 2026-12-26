@@ -29,4 +29,12 @@ public record FileJobRecord
     public int? ExitCode { get; init; }
     public DateTime? StartedAt { get; init; }
     public DateTime? CompletedAt { get; init; }
+
+    /// <summary>Why the file failed, in the tool's own words. Null unless Status is Failed.</summary>
+    public string? Error { get; init; }
+
+    // Sizes before and after encoding. Only the handbrake step sets these, and only for
+    // files it encoded in this run, so older manifests and inherited files don't have them.
+    public long? InputBytes { get; init; }
+    public long? OutputBytes { get; init; }
 }
