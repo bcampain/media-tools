@@ -149,7 +149,7 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
             .Select(f => new FileJobRecord
             {
                 InputPath  = f,
-                OutputPath = NormMp4ToMp4(f),
+                OutputPath = VideoPathMapper.MapNormalizeOutput(f),
                 Status     = inheritedFiles?.Contains(f) == true
                                  ? StepStatus.Inherited
                                  : StepStatus.Pending
@@ -433,25 +433,6 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
         if (!File.Exists(filePath)) return [];
         if (!filePath.EndsWith(".norm.mp4", StringComparison.OrdinalIgnoreCase)) return [];
         return [filePath];
-    }
-
-    // ─── Path Helpers ─────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Maps a .norm.mp4 staging file to its final .mp4 output path.
-    /// Strips the ".norm.mp4" suffix and appends ".mp4".
-    ///
-    /// Example: /staging/tv/ShowName/S01E01.norm.mp4 → /staging/tv/ShowName/S01E01.mp4
-    ///
-    /// This is the inverse of VideoPathMapper.MapHandbrakeOutput and completes the
-    /// handoff contract: step 1 produces .norm.mp4, step 2 produces .mp4.
-    /// </summary>
-    private static string NormMp4ToMp4(string normMp4Path)
-    {
-        const string suffix = ".norm.mp4";
-        return normMp4Path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
-            ? normMp4Path[..^suffix.Length] + ".mp4"
-            : normMp4Path + ".mp4";
     }
 
     // ─── Audio Channel Probing ────────────────────────────────────────────────

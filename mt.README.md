@@ -230,7 +230,7 @@ For single-file movie/clip targets, normalize and promote receive the staging **
 | 0    | Success                                           | all                  |
 | 2    | Validation failure (bad target path/shape)        | all                  |
 | 3    | Partial failure: some files failed                | handbrake, normalize |
-| 3    | Pre-check failed: `.norm.mp4` files still present | promote              |
+| 3    | Nothing to promote: every file needs normalize    | promote              |
 | 4    | Promote copy failure (rsync error)                | promote              |
 | 5    | Archive failure (rsync error)                     | promote              |
 
@@ -239,6 +239,12 @@ Note: rc=3 from handbrake/normalize means some files were processed but others f
 **Stopping and resuming**
 
 HandBrake and ffmpeg write to `_tmp_<name>`, which is renamed only once it's finished, so a stopped run never leaves a partial file that looks complete. `--resume` or `--resume-from <run id>` keeps finished files and encodes the interrupted one again.
+
+**When some files fail**
+
+The rest of the batch carries on and is promoted. A file that didn't make it keeps its original in `/incoming` (with its external subtitles), and only finished files are archived. A file that failed in normalize also keeps its encoded `.norm.mp4` in `/staging`. Run the same target again to retry just those files.
+
+If you replace a bad original with a better copy, delete its `.norm.mp4` from `/staging` first. Otherwise HandBrake sees that file and skips the new original.
 
 **Per-file details in the run manifest**
 

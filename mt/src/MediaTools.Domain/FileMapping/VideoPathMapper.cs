@@ -48,6 +48,16 @@ public static class VideoPathMapper
     }
 
     /// <summary>
+    /// Maps a .norm.mp4 staging file to the .mp4 that the normalize step makes from it.
+    ///
+    /// Example: /staging/tv/ShowName/S01E01.norm.mp4 → /staging/tv/ShowName/S01E01.mp4
+    /// </summary>
+    public static string MapNormalizeOutput(string normMp4Path) =>
+        (normMp4Path.EndsWith(NormMp4Extension, StringComparison.OrdinalIgnoreCase)
+            ? normMp4Path[..^NormMp4Extension.Length]
+            : normMp4Path) + ".mp4";
+
+    /// <summary>
     /// Name of the sibling folder that may hold external subtitle files for the
     /// videos in the same directory (common in TV release layouts).
     /// </summary>

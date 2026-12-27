@@ -1,5 +1,6 @@
 using MediaTools.Domain.FileMapping;
 using MediaTools.Domain.Models;
+using MediaTools.Domain.Validation;
 using MediaTools.Infrastructure.Logging;
 using MediaTools.Infrastructure.Notifications;
 using MediaTools.Scripts;
@@ -63,19 +64,23 @@ public class NativePromoteRunner(IDiscordNotifier discord) : IPromoteRunner
             return 2;
         }
 
-        if (targetMode == TargetMode.Dir && HasRemainingNormFiles(target))
-        {
-            log.Error("[promote] .norm.mp4 files remain under target. Run normalize_audio first.");
-            var msg = run.Kind == Kind.Tv
-                ? $"{targetLabel}: {labelValue} | run_id={run.RunId}\n.norm.mp4 files remain under staging show root. Run normalize_audio first."
-                : $"{targetLabel}: {labelValue} | run_id={run.RunId}\n.norm.mp4 files remain under target. Run normalize_audio first.\nTarget: {target}";
-            await discord.NotifyAsync("⚠️ Step 3 of 3: Promote to Library finished", msg, run.LogFile, ct);
-            return 3;
-        }
-
         var inputFiles = targetMode == TargetMode.File
             ? [target]
             : DiscoverPromoteFiles(target);
+
+        // Files that HandBrake finished but normalize didn't. They stay where they are, and
+        // the rest of the batch goes ahead without them.
+        var notNormalized = targetMode == TargetMode.Dir ? FindRemainingNormFiles(target) : [];
+        foreach (var f in notNormalized)
+            log.Warn($"[promote] Leaving behind (not normalized): {f}");
+
+        if (inputFiles.Count == 0 && notNormalized.Count > 0)
+        {
+            log.Error("[promote] Nothing to promote: every file still needs normalize.");
+            var msg = $"{targetLabel}: {labelValue} | run_id={run.RunId}\nNothing to promote: {notNormalized.Count} file(s) still need normalize.";
+            await discord.NotifyAsync("⚠️ Step 3 of 3: Promote to Library finished", msg, run.LogFile, ct);
+            return 3;
+        }
 
         if (inputFiles.Count == 0)
         {
@@ -212,8 +217,7 @@ public class NativePromoteRunner(IDiscordNotifier discord) : IPromoteRunner
             // inherited files must be included alongside newly-promoted ones.  If the
             // prior run was cancelled before its own cleanup ran, their staging copies
             // and incoming originals may still be on disk and need to be swept up here.
-            // For TV the show-root directory delete already covers everything, so the
-            // extra entries are harmless (File.Exists guards prevent double-work).
+            // For TV this list also decides which originals are done with and can be archived.
             var allInputsForPostProcessing = new List<string>(promotedInputs);
             allInputsForPostProcessing.AddRange(
                 jobs.Where(j => j.Status == StepStatus.Inherited).Select(j => j.InputPath));
@@ -231,10 +235,11 @@ public class NativePromoteRunner(IDiscordNotifier discord) : IPromoteRunner
                 await discord.NotifyAsync("⚠️ Step 3 of 3: Promote to Library archive prune", pruneMsg, run.LogFile, ct);
             }
 
-            CleanupStaging(target, targetMode, run.Kind, allInputsForPostProcessing, log);
+            CleanupStaging(target, targetMode, run.Kind, allInputsForPostProcessing, notNormalized.Count > 0, log);
         }
 
-        var inheritedSuffix = inheritedCount > 0 ? $" inherited={inheritedCount}" : "";
+        var inheritedSuffix = (inheritedCount > 0 ? $" inherited={inheritedCount}" : "") +
+                              (notNormalized.Count > 0 ? $" not_normalized={notNormalized.Count}" : "");
         var doneMsg = run.Kind == Kind.Tv
             ? $"{targetLabel}: {labelValue} | run_id={run.RunId} | created={createdCount} overwritten={overwrittenCount} failed=0{inheritedSuffix}"
             : $"{targetLabel}: {labelValue} | run_id={run.RunId} | created={createdCount} overwritten={overwrittenCount} failed=0{inheritedSuffix}";
@@ -243,9 +248,11 @@ public class NativePromoteRunner(IDiscordNotifier discord) : IPromoteRunner
         return 0;
     }
 
-    private static bool HasRemainingNormFiles(string target) =>
+    private static List<string> FindRemainingNormFiles(string target) =>
         Directory.EnumerateFiles(target, "*.norm.mp4", SearchOption.AllDirectories)
-            .Any(f => !Path.GetFileName(f).StartsWith("._", StringComparison.Ordinal) && !TempFileName.IsTemp(f));
+            .Where(f => !Path.GetFileName(f).StartsWith("._", StringComparison.Ordinal) && !TempFileName.IsTemp(f))
+            .OrderBy(f => f, StringComparer.Ordinal)
+            .ToList();
 
     private static List<string> DiscoverPromoteFiles(string target) =>
         Directory.EnumerateFiles(target, "*.mp4", SearchOption.AllDirectories)
@@ -307,8 +314,26 @@ public class NativePromoteRunner(IDiscordNotifier discord) : IPromoteRunner
                     return 0;
                 }
 
-                CopyDirectoryContents(incomingShowRoot, archiveDir);
-                Directory.Delete(incomingShowRoot, recursive: true);
+                var keep = FindUnfinishedOriginals(incomingShowRoot, run, promotedInputs);
+                foreach (var f in keep)
+                    log.Warn($"[promote] archive: keeping in incoming (not promoted): {f}");
+
+                // Copy everything first and delete afterwards, so a failed copy loses nothing.
+                var archived = Directory.EnumerateFiles(incomingShowRoot, "*", SearchOption.AllDirectories)
+                    .Where(f => !keep.Contains(f))
+                    .ToList();
+                CopyFiles(archived, incomingShowRoot, archiveDir);
+
+                if (keep.Count == 0)
+                {
+                    Directory.Delete(incomingShowRoot, recursive: true);
+                }
+                else
+                {
+                    archived.ForEach(File.Delete);
+                    DeleteEmptyDirectories(incomingShowRoot, stopAt: incomingShowRoot);
+                }
+
                 log.Info($"[promote] archive: OK -> {archiveDir}");
                 return 0;
             }
@@ -348,6 +373,31 @@ public class NativePromoteRunner(IDiscordNotifier discord) : IPromoteRunner
         }
     }
 
+    /// <summary>
+    /// Finds a show's originals that didn't make it to the library, plus their external subtitles.
+    ///
+    /// It works backwards from what was promoted instead of from a list of failures, so it doesn't
+    /// matter which step let a file down, or whether that happened in this run.
+    /// </summary>
+    private static HashSet<string> FindUnfinishedOriginals(
+        string incomingShowRoot, PipelineRun run, IEnumerable<string> promotedInputs)
+    {
+        var promoted = promotedInputs.ToHashSet(StringComparer.Ordinal);
+
+        var unfinished = Directory.EnumerateFiles(incomingShowRoot, "*", SearchOption.AllDirectories)
+            .Where(f => !Path.GetFileName(f).StartsWith('.') &&
+                        TargetValidator.VideoExtensions.Contains(Path.GetExtension(f).ToLowerInvariant()))
+            .Where(f => !promoted.Contains(VideoPathMapper.MapNormalizeOutput(
+                VideoPathMapper.MapHandbrakeOutput(f, run.IncomingRoot, run.StagingRoot))))
+            .ToList();
+
+        // SelectMany flattens the lists: each video contributes itself and its possible subtitles.
+        return unfinished
+            .SelectMany(f => VideoPathMapper.ExternalSubtitleCandidates(f).Prepend(f))
+            .Where(File.Exists)
+            .ToHashSet(StringComparer.Ordinal);
+    }
+
     private static int PruneArchives(string archiveBase, int retentionDays, ILogSink log)
     {
         if (!Directory.Exists(archiveBase))
@@ -382,6 +432,7 @@ public class NativePromoteRunner(IDiscordNotifier discord) : IPromoteRunner
         TargetMode targetMode,
         Kind kind,
         List<string> promotedInputs,
+        bool filesLeftBehind,
         ILogSink log)
     {
         var deletedFiles = 0;
@@ -399,7 +450,9 @@ public class NativePromoteRunner(IDiscordNotifier discord) : IPromoteRunner
             }
         }
 
-        if (kind == Kind.Tv)
+        // Files that still need normalize stay in staging, so running the show again doesn't
+        // have to encode them again. Then only the promoted files and empty folders go.
+        if (kind == Kind.Tv && !filesLeftBehind)
         {
             try
             {
@@ -448,15 +501,12 @@ public class NativePromoteRunner(IDiscordNotifier discord) : IPromoteRunner
         return false;
     }
 
-    private static void CopyDirectoryContents(string srcDir, string destDir)
+    private static void CopyFiles(IEnumerable<string> files, string srcDir, string destDir)
     {
-        foreach (var file in Directory.EnumerateFiles(srcDir, "*", SearchOption.AllDirectories))
+        foreach (var file in files)
         {
-            var relative = Path.GetRelativePath(srcDir, file);
-            var dest = Path.Combine(destDir, relative);
-            var parent = Path.GetDirectoryName(dest);
-            if (!string.IsNullOrEmpty(parent))
-                Directory.CreateDirectory(parent);
+            var dest = Path.Combine(destDir, Path.GetRelativePath(srcDir, file));
+            Directory.CreateDirectory(Path.GetDirectoryName(dest)!);
             File.Copy(file, dest, overwrite: true);
         }
     }
