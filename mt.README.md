@@ -238,7 +238,7 @@ Note: rc=3 from handbrake/normalize means some files were processed but others f
 
 **Stopping and resuming**
 
-HandBrake encodes to `<name>.norm.mp4.tmp.mp4` and the file is renamed to `<name>.norm.mp4` only once it's finished, so a stopped run never leaves a partial file that looks complete. `--resume` or `--resume-from <run id>` keeps finished files and encodes the interrupted one again.
+HandBrake and ffmpeg write to `_tmp_<name>`, which is renamed only once it's finished, so a stopped run never leaves a partial file that looks complete. `--resume` or `--resume-from <run id>` keeps finished files and encodes the interrupted one again.
 
 **Per-file details in the run manifest**
 

@@ -30,8 +30,8 @@ namespace MediaTools.App.Handbrake;
 ///                      (soft, English, not default). See BuildHandBrakeArgs.
 ///
 /// Temporary output:
-///   HandBrakeCLI writes to a .norm.mp4.tmp.mp4 sibling, which is moved to the .norm.mp4 path
-///   only after a successful encode. A stopped run therefore can't leave a partial file that a
+///   HandBrakeCLI writes to a "_tmp_" file (see TempFileName), which is renamed to the real
+///   name only after a successful encode. A stopped run therefore can't leave a partial file that a
 ///   resumed run would mistake for a finished one. NativeNormalizeRunner does the same.
 ///
 /// Progress is reported after each file completes (or fails), and once at the start
@@ -198,7 +198,7 @@ public class NativeHandbrakeRunner(
             }
 
             // ── Run HandBrakeCLI ──────────────────────────────────────────────
-            var tmpFile = BuildTmpPath(job.OutputPath);
+            var tmpFile = TempFileName.For(job.OutputPath);
             int rc;
             string? error;
             try
@@ -612,13 +612,6 @@ public class NativeHandbrakeRunner(
 
         return null;
     }
-
-    /// <summary>
-    /// The path HandBrakeCLI writes to while encoding: "Alien.norm.mp4" → "Alien.norm.mp4.tmp.mp4".
-    /// It must not end in .norm.mp4, or normalize would pick up unfinished files, and it must end
-    /// in .tmp.mp4, which promote ignores.
-    /// </summary>
-    internal static string BuildTmpPath(string outputPath) => outputPath + ".tmp.mp4";
 
     // Best-effort: a missing size must never fail a file that encoded successfully.
     private static long? TryGetSize(string path)

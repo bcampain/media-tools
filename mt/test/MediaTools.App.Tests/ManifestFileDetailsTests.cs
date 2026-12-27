@@ -1,5 +1,4 @@
 using FluentAssertions;
-using MediaTools.App.Handbrake;
 using MediaTools.Domain.Models;
 using MediaTools.Infrastructure.Manifests;
 
@@ -80,16 +79,5 @@ public sealed class ManifestFileDetailsTests : IDisposable
 
         resume.GetInheritedInputPaths(prior!, "handbrake")
             .Should().Equal("/incoming/tv/Show/done.mkv");
-    }
-
-    [Fact]
-    public void HandbrakeTempFile_IsInvisibleToLaterSteps()
-    {
-        // normalize picks up *.norm.mp4, and promote ignores *.tmp.mp4. If this name ever
-        // matched the first rule, a half-encoded file could move on down the pipeline.
-        var tmp = NativeHandbrakeRunner.BuildTmpPath("/staging/movies/Alien.norm.mp4");
-
-        tmp.EndsWith(".norm.mp4").Should().BeFalse();
-        tmp.EndsWith(".tmp.mp4").Should().BeTrue();
     }
 }

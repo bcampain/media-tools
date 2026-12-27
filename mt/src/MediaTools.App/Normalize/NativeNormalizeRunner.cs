@@ -2,6 +2,7 @@ using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
 using MediaTools.App.Processes;
+using MediaTools.Domain.FileMapping;
 using MediaTools.Domain.Models;
 using MediaTools.Infrastructure.Logging;
 using MediaTools.Infrastructure.Notifications;
@@ -45,7 +46,7 @@ namespace MediaTools.App.Normalize;
 ///   Silent audio guard is not applied in this mode (mirrors the bash script).
 ///
 /// Temporary output:
-///   ffmpeg writes to a .mp4.tmp.mp4 sibling, which is atomically moved over the .mp4
+///   ffmpeg writes to a "_tmp_" file (see TempFileName), which is atomically moved over the .mp4
 ///   destination only after a successful encode. This prevents partial files from ever
 ///   appearing at the final path.
 /// </summary>
@@ -245,7 +246,7 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
             // ── Build and run the ffmpeg command ──────────────────────────────
             var addStereo = channels >= 6 &&
                             string.Equals(options.StereoTrack, "on", StringComparison.OrdinalIgnoreCase);
-            var tmpFile   = BuildTmpPath(job.OutputPath);
+            var tmpFile   = TempFileName.For(job.OutputPath);
             int rc;
             string? error;
 
@@ -417,7 +418,7 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
             .Where(f =>
             {
                 var name = Path.GetFileName(f);
-                return !name.StartsWith("._") && name != ".DS_Store";
+                return !name.StartsWith("._") && name != ".DS_Store" && !TempFileName.IsTemp(f);
             })
             .OrderBy(f => f, StringComparer.Ordinal)
             .ToList();
@@ -451,22 +452,6 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
         return normMp4Path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
             ? normMp4Path[..^suffix.Length] + ".mp4"
             : normMp4Path + ".mp4";
-    }
-
-    /// <summary>
-    /// Builds the temporary output path written during ffmpeg encoding.
-    /// The temp file is a sibling of the final output, distinguishable by its extension.
-    ///
-    /// Example: /staging/movies/Alien.mp4 → /staging/movies/Alien.mp4.tmp.mp4
-    ///
-    /// Mirrors the bash script's pattern: tmp_file="${out_file%.mp4}.mp4.tmp.mp4"
-    /// Using .tmp.mp4 (not just .tmp) keeps ffmpeg happy with the container format.
-    /// </summary>
-    private static string BuildTmpPath(string outPath)
-    {
-        var dir  = Path.GetDirectoryName(outPath)!;
-        var stem = Path.GetFileNameWithoutExtension(outPath);   // e.g. "Alien"
-        return Path.Combine(dir, stem + ".mp4.tmp.mp4");        // e.g. "Alien.mp4.tmp.mp4"
     }
 
     // ─── Audio Channel Probing ────────────────────────────────────────────────

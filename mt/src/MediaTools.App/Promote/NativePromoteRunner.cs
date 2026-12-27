@@ -245,7 +245,7 @@ public class NativePromoteRunner(IDiscordNotifier discord) : IPromoteRunner
 
     private static bool HasRemainingNormFiles(string target) =>
         Directory.EnumerateFiles(target, "*.norm.mp4", SearchOption.AllDirectories)
-            .Any(f => !Path.GetFileName(f).StartsWith("._", StringComparison.Ordinal));
+            .Any(f => !Path.GetFileName(f).StartsWith("._", StringComparison.Ordinal) && !TempFileName.IsTemp(f));
 
     private static List<string> DiscoverPromoteFiles(string target) =>
         Directory.EnumerateFiles(target, "*.mp4", SearchOption.AllDirectories)
@@ -253,6 +253,7 @@ public class NativePromoteRunner(IDiscordNotifier discord) : IPromoteRunner
             {
                 var file = Path.GetFileName(f);
                 return !file.StartsWith("._", StringComparison.Ordinal) &&
+                       !TempFileName.IsTemp(f) &&
                        !file.EndsWith(".norm.mp4", StringComparison.OrdinalIgnoreCase) &&
                        !file.EndsWith(".tmp", StringComparison.OrdinalIgnoreCase) &&
                        !file.EndsWith(".tmp.mp4", StringComparison.OrdinalIgnoreCase);
