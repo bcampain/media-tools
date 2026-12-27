@@ -233,6 +233,7 @@ For single-file movie/clip targets, normalize and promote receive the staging **
 | 3    | Nothing to promote: every file needs normalize    | promote              |
 | 4    | Promote copy failure (rsync error)                | promote              |
 | 5    | Archive failure (rsync error)                     | promote              |
+| 124  | Gave up after 3 stalls in a row; always halts     | handbrake            |
 
 Note: rc=3 from handbrake/normalize means some files were processed but others failed. With `--stop-on-error` (default), this halts the pipeline. rc=4/5 from promote are always fatal.
 
@@ -245,6 +246,14 @@ HandBrake and ffmpeg write to `_tmp_<name>`, which is renamed only once it's fin
 The rest of the batch carries on and is promoted. A file that didn't make it keeps its original in `/incoming` (with its external subtitles), and only finished files are archived. A file that failed in normalize also keeps its encoded `.norm.mp4` in `/staging`. Run the same target again to retry just those files.
 
 If you replace a bad original with a better copy, delete its `.norm.mp4` from `/staging` first. Otherwise HandBrake sees that file and skips the new original.
+
+**When HandBrake stalls**
+
+HandBrake sometimes hangs without exiting. If it makes no progress for 5 minutes, `mt` kills it, marks that file failed and starts the next one. Repeated output doesn't count as progress, so an encode frozen at 40% is caught too.
+
+The handbrake log has a `STALLED` entry with the last output, the CPU time used and what each thread was waiting for. In the manifest, the file has `exit_code` 124 and an `error` that starts with "Stalled:". To retry it, run the same target again.
+
+After 3 stalls in a row, `mt` pauses the whole run, because the GPU or its driver is probably the problem and not the files. Nothing is normalized or promoted, even with `--stop-on-error false`. The run is marked failed with exit code 124, finished encodes stay in `/staging`, and Discord gets the command to continue. Check the server (a reboot may be needed), then use `--resume-from <run id>`: it retries the stalled files and carries on with the rest.
 
 **Per-file details in the run manifest**
 

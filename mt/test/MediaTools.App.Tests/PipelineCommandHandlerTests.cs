@@ -146,6 +146,31 @@ public class PipelineCommandHandlerTests
         }
     }
 
+    // Simulates handbrake giving up after too many stalls, with one file already finished.
+    private class StalledHandbrakeRunner : IHandbrakeRunner
+    {
+        public Task<int> RunAsync(
+            string target, PipelineRun run, HandbrakeScriptOptions options,
+            Action<StepFileProgress>? onProgress, ILogSink log, CancellationToken ct,
+            IReadOnlySet<string>? inheritedFiles = null)
+        {
+            onProgress?.Invoke(new StepFileProgress
+            {
+                TotalFiles     = 1,
+                ProcessedFiles = 1,
+                FailedFiles    = 0,
+                Files          = [new FileJobRecord
+                {
+                    InputPath  = "/incoming/tv/My Show/done.mkv",
+                    OutputPath = "/staging/tv/My Show/done.norm.mp4",
+                    Status     = StepStatus.Complete,
+                    ExitCode   = 0
+                }]
+            });
+            return Task.FromResult(IHandbrakeRunner.StalledExitCode);
+        }
+    }
+
     // Simulates a runner being interrupted mid-execution (e.g. Ctrl+C).
     // Calls ct.ThrowIfCancellationRequested() so a pre-cancelled token causes
     // an OperationCanceledException the same way a real runner would produce it.
@@ -400,6 +425,27 @@ public class PipelineCommandHandlerTests
         var steps = writer.Last!.Steps;
         steps.Should().Contain(s => s.Name == "normalize" && s.Status == StepStatus.Pending);
         steps.Should().Contain(s => s.Name == "promote"   && s.Status == StepStatus.Pending);
+    }
+
+    // ── Handbrake gave up after repeated stalls: always pause ────────────────
+
+    [Fact]
+    public async Task HandleAsync_HandbrakeGaveUp_PausesTheRun_EvenWithStopOnErrorFalse()
+    {
+        var writer  = new CapturingManifestWriter();
+        var handler = new PipelineCommandHandler(
+            new StalledHandbrakeRunner(), new NullNormalizeRunner(), new NullPromoteRunner(),
+            new NullDiscordNotifier(), writer, new NullRunResumeService());
+        var options = OptionsFor("/incoming/tv/My Show", dryRun: false) with { Yes = true, StopOnError = false };
+
+        var rc = await handler.HandleAsync(options, CancellationToken.None);
+
+        rc.Should().Be(IHandbrakeRunner.StalledExitCode);
+        // --resume refuses Complete runs, so Failed is what makes this one resumable.
+        writer.Last!.Status.Should().Be(RunStatus.Failed);
+        writer.Last.ExitCode.Should().Be(IHandbrakeRunner.StalledExitCode);
+        writer.Last.Steps.Where(s => s.Name != "handbrake")
+            .Should().OnlyContain(s => s.Status == StepStatus.Pending);
     }
 
     // ── Valid target / dry-run tests ─────────────────────────────────────────

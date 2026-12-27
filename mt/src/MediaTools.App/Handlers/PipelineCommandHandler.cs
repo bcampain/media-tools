@@ -207,6 +207,25 @@ public class PipelineCommandHandler(
             manifest = manifest.WithStep("handbrake", s => s.AsCompleted(DateTime.UtcNow, rc));
             manifests.Write(manifest);
 
+            // HandBrake kept stalling and gave up partway. That's a pause, not a finished batch with
+            // a few bad files, so stop here whatever --stop-on-error says. Marking the run Failed
+            // is what lets --resume pick it up. Finished encodes wait in staging until then.
+            if (rc == IHandbrakeRunner.StalledExitCode)
+            {
+                var resumeCommand = $"mt pipeline \"{options.Target}\" --resume-from {runId}";
+                pipelineLog.Error("[pipeline] Paused: handbrake gave up after repeated stalls. Finished encodes are kept in staging.");
+                pipelineLog.Error($"[pipeline] To continue: {resumeCommand}");
+                manifest = manifest.WithStatus(RunStatus.Failed, rc, DateTime.UtcNow);
+                manifests.Write(manifest);
+
+                if (options.Notify)
+                    await discord.NotifyAsync(
+                        "⏸️ mt pipeline: Paused at handbrake",
+                        $"RunId {runId}\nFinished encodes are kept in staging. To continue:\n{resumeCommand}",
+                        manifest.LogFile, ct);
+                return rc;
+            }
+
             if (rc != 0)
             {
                 if (options.StopOnError)

@@ -17,6 +17,16 @@ namespace MediaTools.Scripts;
 /// </summary>
 public interface IHandbrakeRunner
 {
+    /// <summary>
+    /// Means "stalled". It's recorded for each file that stalled, and RunAsync returns it when
+    /// the step gave up early because several stalled in a row.
+    ///
+    /// It's 124 because that's what the Linux `timeout` command returns, and HandBrakeCLI doesn't
+    /// use it. It's on the interface because it's part of the contract: the pipeline handler
+    /// has to recognize it without knowing which runner it's talking to.
+    /// </summary>
+    const int StalledExitCode = 124;
+
     Task<int> RunAsync(
         string                     target,
         PipelineRun                run,
