@@ -34,6 +34,12 @@ namespace MediaTools.App.Handbrake;
 ///   name only after a successful encode. A stopped run therefore can't leave a partial file that a
 ///   resumed run would mistake for a finished one. NativeNormalizeRunner does the same.
 ///
+/// Stalled encodes:
+///   HandBrakeCLI can hang without exiting. If it makes no progress for StallLimit, it's killed,
+///   the file is marked Failed with exit code StalledExitCode, and the batch moves on.
+///   After MaxStallsInARow the step gives up, because then the files aren't the problem.
+///   See StallWatchdog.
+///
 /// Progress is reported after each file completes (or fails), and once at the start
 /// with all files as "pending" so the dashboard can show the total file count immediately.
 /// </summary>
@@ -50,6 +56,21 @@ public class NativeHandbrakeRunner(
         "/Applications/HandBrakeCLI",   // macOS drag-and-drop install
     ];
 
+    // Giving up after repeated failures is a simple "circuit breaker". One stall is bad luck, but
+    // three in a row points to the GPU or its driver, and every file after that would fail too.
+    internal const int MaxStallsInARow = 3;
+
+    // A healthy encode reports progress several times a second. The longest normal silence is the
+    // scan before it or writing out the finished mp4 after it, so 5 minutes leaves plenty of room.
+    // `init` lets tests shorten it with an object initializer; DI uses the default.
+    internal TimeSpan StallLimit { get; init; } = TimeSpan.FromMinutes(5);
+
+    // Lets tests run a stand-in script instead of the real HandBrakeCLI.
+    internal string? HandBrakePathOverride { get; init; }
+
+    // How long to wait for a killed process to go away.
+    private static readonly TimeSpan KillGracePeriod = TimeSpan.FromSeconds(10);
+
     // Lazy so the PATH search happens once, on first use, for the lifetime of the
     // singleton. The executable path never changes while the process is running.
     private readonly Lazy<string?> _handBrakePath = new(FindHandBrakeCLI);
@@ -65,7 +86,7 @@ public class NativeHandbrakeRunner(
         CancellationToken         ct,
         IReadOnlySet<string>?     inheritedFiles = null)
     {
-        var hbPath = _handBrakePath.Value;
+        var hbPath = HandBrakePathOverride ?? _handBrakePath.Value;
         if (hbPath is null)
         {
             log.Error("[handbrake] HandBrakeCLI not found.");
@@ -75,6 +96,7 @@ public class NativeHandbrakeRunner(
         }
 
         log.Info($"[handbrake] Using HandBrakeCLI: {hbPath}");
+        log.Info($"[handbrake] Stall limit: {FormatDuration(StallLimit)} without progress");
 
         // ── Discover input files ──────────────────────────────────────────────
         var inputFiles = File.Exists(target)
@@ -119,6 +141,8 @@ public class NativeHandbrakeRunner(
         ReportProgress(onProgress, jobs, currentFile: null);
 
         var failedCount  = 0;
+        var stalledCount = 0;
+        var stallsInARow = 0;
         var skippedCount = 0;
         var createdCount = 0;
 
@@ -229,6 +253,9 @@ public class NativeHandbrakeRunner(
                 }
             }
 
+            // Any other result, even an ordinary failure, means HandBrake is still responding.
+            stallsInARow = rc == IHandbrakeRunner.StalledExitCode ? stallsInARow + 1 : 0;
+
             var completedAt = DateTime.UtcNow;
             if (rc == 0)
             {
@@ -265,6 +292,7 @@ public class NativeHandbrakeRunner(
                 // Update status and persist before notifying Discord (same reason as above).
                 jobs[i] = jobs[i] with { Status = StepStatus.Failed, CompletedAt = completedAt, ExitCode = rc, Error = error };
                 failedCount++;
+                if (rc == IHandbrakeRunner.StalledExitCode) stalledCount++;
                 ReportProgress(onProgress, jobs, currentFile: null);
 
                 await discord.NotifyAsync(
@@ -272,14 +300,35 @@ public class NativeHandbrakeRunner(
                     $"Target: {target} | run_id={run.RunId}\nFailed file: {fileName}" +
                     (error is null ? "" : $"\nReason: {error}"),
                     run.LogFile, ct);
+
+                // The files not reached yet stay Pending, so a resumed run picks them up.
+                if (stallsInARow >= MaxStallsInARow) break;
             }
         }
 
+        var gaveUp = stallsInARow >= MaxStallsInARow;
+
         log.Info($"[handbrake] Complete: {createdCount + skippedCount}/{jobs.Count - inheritedCount} succeeded" +
                  (failedCount > 0  ? $", {failedCount} failed"   : "") +
+                 (stalledCount > 0 ? $" ({stalledCount} stalled)" : "") +
                  (inheritedCount > 0 ? $", {inheritedCount} inherited" : ""));
 
-        var completeMessage = $"Target: {target} | run_id={run.RunId} | created={createdCount} skipped={skippedCount} failed={failedCount}";
+        if (gaveUp)
+        {
+            var notStarted = jobs.Count(j => j.Status == StepStatus.Pending);
+            log.Error($"[handbrake] GAVE UP: {MaxStallsInARow} files in a row stalled, so the GPU or its driver " +
+                      $"is probably in trouble. {notStarted} file(s) not started.");
+            await discord.NotifyAsync(
+                $"🛑 HandBrake: Gave up after {MaxStallsInARow} stalls in a row",
+                $"Target: {target} | run_id={run.RunId}\n" +
+                $"Finished: {createdCount + skippedCount + inheritedCount}/{jobs.Count}, failed: {failedCount}, not started: {notStarted}\n" +
+                "The GPU or its driver is probably in trouble. Consider rebooting the server before trying again.",
+                run.LogFile, ct);
+            return IHandbrakeRunner.StalledExitCode;
+        }
+
+        var completeMessage = $"Target: {target} | run_id={run.RunId} | created={createdCount} skipped={skippedCount} failed={failedCount}" +
+                              (stalledCount > 0 ? $" (stalled={stalledCount})" : "");
         await discord.NotifyAsync("✅ Step 1 of 3: HandBrake finished", completeMessage, run.LogFile, ct);
 
         return failedCount > 0 ? 1 : 0;
@@ -408,6 +457,7 @@ public class NativeHandbrakeRunner(
 
     /// <summary>
     /// Runs HandBrakeCLI for one file. Returns its exit code and, on failure, the reason it gave.
+    /// If it stalls, it's killed and the exit code is StalledExitCode.
     /// </summary>
     private async Task<(int ExitCode, string? Error)> EncodeFileAsync(
         string                 hbPath,
@@ -431,6 +481,7 @@ public class NativeHandbrakeRunner(
 
         using var process = new Process { StartInfo = psi };
         var stderrTail = new StderrTail();
+        using var watchdog = new StallWatchdog(StallLimit, ct);
 
         // HandBrakeCLI writes encoding progress to stdout and diagnostic info to stderr.
         // We forward both to the console (same approach as the old script runners) so
@@ -441,21 +492,29 @@ public class NativeHandbrakeRunner(
             // Suppress the noisy per-frame progress lines from the log file but still
             // print them to console so the operator sees live progress in the terminal.
             Console.WriteLine(e.Data);
+            watchdog.Record(e.Data);
         };
         process.ErrorDataReceived += (_, e) =>
         {
             if (e.Data is null) return;
             Console.Error.WriteLine(e.Data);
             stderrTail.Add(e.Data);
+            watchdog.Record(e.Data);
         };
 
+        var elapsed = Stopwatch.StartNew();
         process.Start();
         process.BeginOutputReadLine();
         process.BeginErrorReadLine();
 
         try
         {
-            await process.WaitForExitAsync(ct);
+            await process.WaitForExitAsync(watchdog.Token);
+        }
+        // `when` is an exception filter: a Ctrl+C doesn't match, so it falls through to the next catch.
+        catch (OperationCanceledException) when (watchdog.HasStalled)
+        {
+            return StopStalledProcess(process, watchdog, stderrTail, elapsed.Elapsed, log);
         }
         catch (OperationCanceledException)
         {
@@ -469,6 +528,38 @@ public class NativeHandbrakeRunner(
 
         stderrTail.LogTo(log, "handbrake", "HandBrakeCLI");
         return (process.ExitCode, stderrTail.Reason);
+    }
+
+    /// <summary>
+    /// Logs what a stalled HandBrakeCLI was doing, then kills it. Returns the result for its file.
+    /// </summary>
+    private static (int ExitCode, string? Error) StopStalledProcess(
+        Process process, StallWatchdog watchdog, StderrTail stderrTail, TimeSpan elapsed, ILogSink log)
+    {
+        var silence  = FormatDuration(watchdog.SinceProgress);
+        var lastLine = watchdog.LastLine ?? "(nothing)";
+
+        log.Error($"[handbrake]   STALLED: no progress for {silence}, {FormatDuration(elapsed)} after this file started.");
+        log.Error($"[handbrake]     last output: {lastLine}");
+        foreach (var line in ProcessSnapshot.Describe(process))
+            log.Error($"[handbrake]     {line}");
+
+        log.Warn("[handbrake]   Killing HandBrakeCLI.");
+        process.Kill(entireProcessTree: true);
+
+        if (process.WaitForExit(KillGracePeriod))
+        {
+            process.WaitForExit();   // the no-arg overload also waits for the last output events
+            stderrTail.LogTo(log, "handbrake", "HandBrakeCLI");
+        }
+        else
+        {
+            log.Error($"[handbrake]   HandBrakeCLI (pid {process.Id}) is still running after being killed. " +
+                      "It's probably stuck in a driver. If the next files stall too, reboot the server.");
+        }
+
+        // StderrTail.Reason isn't used here: an earlier warning wouldn't explain the stall.
+        return (IHandbrakeRunner.StalledExitCode, $"Stalled: no progress for {silence}. Last output: {Shorten(lastLine)}");
     }
 
     // ─── HandBrakeCLI argument construction ──────────────────────────────────
@@ -637,6 +728,13 @@ public class NativeHandbrakeRunner(
             log.Warn($"[handbrake]   Could not delete partial output {outputPath}: {ex.Message}");
         }
     }
+
+    private static string FormatDuration(TimeSpan t) =>
+        t.TotalMinutes >= 1 ? $"{(int)t.TotalMinutes}m {t.Seconds}s" : $"{t.TotalSeconds:0.#}s";
+
+    // This ends up in the manifest and Discord, so keep it short.
+    private static string Shorten(string text) =>
+        text.Length <= 150 ? text : text[..150] + "…";
 
     private static string Quote(string path) => $"\"{path}\"";
 }
