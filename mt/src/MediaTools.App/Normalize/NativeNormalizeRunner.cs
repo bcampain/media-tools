@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Text;
 using System.Text.Json;
+using MediaTools.App.Processes;
+using MediaTools.Domain.FileMapping;
 using MediaTools.Domain.Models;
 using MediaTools.Infrastructure.Logging;
 using MediaTools.Infrastructure.Notifications;
@@ -44,7 +46,7 @@ namespace MediaTools.App.Normalize;
 ///   Silent audio guard is not applied in this mode (mirrors the bash script).
 ///
 /// Temporary output:
-///   ffmpeg writes to a .mp4.tmp.mp4 sibling, which is atomically moved over the .mp4
+///   ffmpeg writes to a "_tmp_" file (see TempFileName), which is atomically moved over the .mp4
 ///   destination only after a successful encode. This prevents partial files from ever
 ///   appearing at the final path.
 /// </summary>
@@ -147,7 +149,7 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
             .Select(f => new FileJobRecord
             {
                 InputPath  = f,
-                OutputPath = NormMp4ToMp4(f),
+                OutputPath = VideoPathMapper.MapNormalizeOutput(f),
                 Status     = inheritedFiles?.Contains(f) == true
                                  ? StepStatus.Inherited
                                  : StepStatus.Pending
@@ -217,7 +219,11 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
             if (probe is null)
             {
                 log.Error($"[normalize]   FAILED (no audio info): {fileName}");
-                jobs[i] = jobs[i] with { Status = StepStatus.Failed, CompletedAt = DateTime.UtcNow, ExitCode = 1 };
+                jobs[i] = jobs[i] with
+                {
+                    Status = StepStatus.Failed, CompletedAt = DateTime.UtcNow, ExitCode = 1,
+                    Error  = "Could not read the audio track"
+                };
                 ReportProgress(onProgress, jobs, currentFile: null);
                 await discord.NotifyAsync(
                     $"❌ ffmpeg: Failed to normalize audio ({i + 1}/{jobs.Count})",
@@ -240,12 +246,13 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
             // ── Build and run the ffmpeg command ──────────────────────────────
             var addStereo = channels >= 6 &&
                             string.Equals(options.StereoTrack, "on", StringComparison.OrdinalIgnoreCase);
-            var tmpFile   = BuildTmpPath(job.OutputPath);
+            var tmpFile   = TempFileName.For(job.OutputPath);
             int rc;
+            string? error;
 
             if (options.OnePass)
             {
-                rc = await ApplyOnePassAsync(ffmpegPath, job.InputPath, tmpFile, options, addStereo, inputOptions, log, ct);
+                (rc, error) = await ApplyOnePassAsync(ffmpegPath, job.InputPath, tmpFile, options, addStereo, inputOptions, log, ct);
             }
             else
             {
@@ -256,7 +263,7 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
                 if (measure.FailedExitCode is int measureRc)
                 {
                     log.Error("[normalize]   Measure pass failed — not treating as silent audio.");
-                    rc = measureRc;
+                    (rc, error) = (measureRc, measure.Error);
                 }
                 else if (measure.IsSilent)
                 {
@@ -271,7 +278,11 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
                     catch (Exception ex)
                     {
                         log.Error($"[normalize]   Failed to rename silent file: {ex.Message}");
-                        jobs[i] = jobs[i] with { Status = StepStatus.Failed, CompletedAt = DateTime.UtcNow, ExitCode = 1 };
+                        jobs[i] = jobs[i] with
+                        {
+                            Status = StepStatus.Failed, CompletedAt = DateTime.UtcNow, ExitCode = 1,
+                            Error  = $"Failed to rename silent file: {ex.Message}"
+                        };
                         ReportProgress(onProgress, jobs, currentFile: null);
                         await discord.NotifyAsync(
                             $"❌ ffmpeg: Failed to handle silent audio ({i + 1}/{jobs.Count})",
@@ -316,7 +327,7 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
                                  $"offset={measure.Stereo.TargetOffset}");
                     }
 
-                    rc = await ApplyTwoPassAsync(ffmpegPath, job.InputPath, tmpFile, options, addStereo, measure, inputOptions, log, ct);
+                    (rc, error) = await ApplyTwoPassAsync(ffmpegPath, job.InputPath, tmpFile, options, addStereo, measure, inputOptions, log, ct);
                 }
             }
 
@@ -334,7 +345,11 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
                 {
                     log.Error($"[normalize]   Failed to finalize output: {ex.Message}");
                     TryDeleteTemp(tmpFile, log);
-                    jobs[i] = jobs[i] with { Status = StepStatus.Failed, CompletedAt = completedAt, ExitCode = 1 };
+                    jobs[i] = jobs[i] with
+                    {
+                        Status = StepStatus.Failed, CompletedAt = completedAt, ExitCode = 1,
+                        Error  = $"Failed to finalize output: {ex.Message}"
+                    };
                     ReportProgress(onProgress, jobs, currentFile: null);
                     failedCount++;
                     continue;
@@ -361,13 +376,14 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
                 TryDeleteTemp(tmpFile, log);
 
                 // Same reason — persist state before Discord.
-                jobs[i] = jobs[i] with { Status = StepStatus.Failed, CompletedAt = completedAt, ExitCode = rc };
+                jobs[i] = jobs[i] with { Status = StepStatus.Failed, CompletedAt = completedAt, ExitCode = rc, Error = error };
                 failedCount++;
                 ReportProgress(onProgress, jobs, currentFile: null);
 
                 await discord.NotifyAsync(
                     $"❌ ffmpeg: Failed to normalize audio ({i + 1}/{jobs.Count})",
-                    $"Target: {target} | run_id={run.RunId}\nFailed file: {fileName}",
+                    $"Target: {target} | run_id={run.RunId}\nFailed file: {fileName}" +
+                    (error is null ? "" : $"\nReason: {error}"),
                     run.LogFile, ct);
             }
         }
@@ -402,7 +418,7 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
             .Where(f =>
             {
                 var name = Path.GetFileName(f);
-                return !name.StartsWith("._") && name != ".DS_Store";
+                return !name.StartsWith("._") && name != ".DS_Store" && !TempFileName.IsTemp(f);
             })
             .OrderBy(f => f, StringComparer.Ordinal)
             .ToList();
@@ -417,41 +433,6 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
         if (!File.Exists(filePath)) return [];
         if (!filePath.EndsWith(".norm.mp4", StringComparison.OrdinalIgnoreCase)) return [];
         return [filePath];
-    }
-
-    // ─── Path Helpers ─────────────────────────────────────────────────────────
-
-    /// <summary>
-    /// Maps a .norm.mp4 staging file to its final .mp4 output path.
-    /// Strips the ".norm.mp4" suffix and appends ".mp4".
-    ///
-    /// Example: /staging/tv/ShowName/S01E01.norm.mp4 → /staging/tv/ShowName/S01E01.mp4
-    ///
-    /// This is the inverse of VideoPathMapper.MapHandbrakeOutput and completes the
-    /// handoff contract: step 1 produces .norm.mp4, step 2 produces .mp4.
-    /// </summary>
-    private static string NormMp4ToMp4(string normMp4Path)
-    {
-        const string suffix = ".norm.mp4";
-        return normMp4Path.EndsWith(suffix, StringComparison.OrdinalIgnoreCase)
-            ? normMp4Path[..^suffix.Length] + ".mp4"
-            : normMp4Path + ".mp4";
-    }
-
-    /// <summary>
-    /// Builds the temporary output path written during ffmpeg encoding.
-    /// The temp file is a sibling of the final output, distinguishable by its extension.
-    ///
-    /// Example: /staging/movies/Alien.mp4 → /staging/movies/Alien.mp4.tmp.mp4
-    ///
-    /// Mirrors the bash script's pattern: tmp_file="${out_file%.mp4}.mp4.tmp.mp4"
-    /// Using .tmp.mp4 (not just .tmp) keeps ffmpeg happy with the container format.
-    /// </summary>
-    private static string BuildTmpPath(string outPath)
-    {
-        var dir  = Path.GetDirectoryName(outPath)!;
-        var stem = Path.GetFileNameWithoutExtension(outPath);   // e.g. "Alien"
-        return Path.Combine(dir, stem + ".mp4.tmp.mp4");        // e.g. "Alien.mp4.tmp.mp4"
     }
 
     // ─── Audio Channel Probing ────────────────────────────────────────────────
@@ -555,10 +536,11 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
         LoudnormMeasurement? Surround,   // non-null only in surround+stereo mode
         LoudnormMeasurement? Stereo,     // present in all two-pass paths
         bool                 IsSilent,
-        int?                 FailedExitCode = null);
+        int?                 FailedExitCode = null,
+        string?              Error = null);
 
-    private static MeasureResult MeasureFailed(int exitCode) =>
-        new(Surround: null, Stereo: null, IsSilent: false, FailedExitCode: exitCode);
+    private static MeasureResult MeasureFailed(int exitCode, string? error) =>
+        new(Surround: null, Stereo: null, IsSilent: false, FailedExitCode: exitCode, Error: error);
 
     /// <summary>
     /// Runs the loudnorm measurement pass (ffmpeg pass 1) for a file.
@@ -584,13 +566,13 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
         if (addStereo)
         {
             log.Info("[normalize]   Measuring surround (5.1) loudness...");
-            var (meas51, rc51) = await MeasureSingleAsync(ffmpegPath, inputFile, options, preFilter: null, inputOptions, log, ct);
+            var (meas51, rc51, err51) = await MeasureSingleAsync(ffmpegPath, inputFile, options, preFilter: null, inputOptions, log, ct);
             // Bail before the stereo pass.
-            if (rc51 != 0) return MeasureFailed(rc51);
+            if (rc51 != 0) return MeasureFailed(rc51, err51);
 
             log.Info("[normalize]   Measuring stereo downmix loudness...");
-            var (measSt, rcSt) = await MeasureSingleAsync(ffmpegPath, inputFile, options, preFilter: StereoPanFilter, inputOptions, log, ct);
-            if (rcSt != 0) return MeasureFailed(rcSt);
+            var (measSt, rcSt, errSt) = await MeasureSingleAsync(ffmpegPath, inputFile, options, preFilter: StereoPanFilter, inputOptions, log, ct);
+            if (rcSt != 0) return MeasureFailed(rcSt, errSt);
 
             if (!IsLoudnormMeasValid(meas51) || !IsLoudnormMeasValid(measSt))
                 return new MeasureResult(null, null, IsSilent: true);
@@ -600,8 +582,8 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
         else
         {
             log.Info("[normalize]   Measuring loudness...");
-            var (meas, rc) = await MeasureSingleAsync(ffmpegPath, inputFile, options, preFilter: null, inputOptions, log, ct);
-            if (rc != 0) return MeasureFailed(rc);
+            var (meas, rc, err) = await MeasureSingleAsync(ffmpegPath, inputFile, options, preFilter: null, inputOptions, log, ct);
+            if (rc != 0) return MeasureFailed(rc, err);
 
             if (!IsLoudnormMeasValid(meas))
                 return new MeasureResult(null, null, IsSilent: true);
@@ -626,9 +608,9 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
     /// <paramref name="preFilter"/> is prepended to the af chain before loudnorm,
     /// which is how the stereo downmix measurement works (pan filter applied first).
     ///
-    /// Returns ffmpeg's exit code alongside the measurement.
+    /// Returns ffmpeg's exit code and, on failure, its reason alongside the measurement.
     /// </summary>
-    private async Task<(LoudnormMeasurement? Measurement, int ExitCode)> MeasureSingleAsync(
+    private async Task<(LoudnormMeasurement? Measurement, int ExitCode, string? Error)> MeasureSingleAsync(
         string                 ffmpegPath,
         string                 inputFile,
         NormalizeScriptOptions options,
@@ -660,7 +642,7 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
 
         using var proc = new Process { StartInfo = psi };
         var stderrBuf  = new StringBuilder();   // full stderr, needed to find the JSON block
-        var stderrTail = new StderrTail();      // short tail, only logged on failure
+        var stderrTail = new StderrTail(IsFfmpegProgressLine);      // short tail, only logged on failure
 
         // loudnorm prints its JSON block to stderr. Mirror it to the console so the
         // operator sees the measurement in real-time (matches bash tee /dev/stderr).
@@ -684,11 +666,11 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
         if (proc.ExitCode != 0)
         {
             log.Error($"[normalize]   ✗ measure pass failed (exit {proc.ExitCode})");
-            stderrTail.LogTo(log);
-            return (null, proc.ExitCode);
+            stderrTail.LogTo(log, "normalize", "ffmpeg");
+            return (null, proc.ExitCode, stderrTail.Reason);
         }
 
-        return (ExtractLoudnormJson(stderrBuf.ToString(), log), 0);
+        return (ExtractLoudnormJson(stderrBuf.ToString(), log), 0, null);
     }
 
     /// <summary>
@@ -795,7 +777,7 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
     ///   -filter:a loudnorm=…
     ///   -movflags +faststart
     /// </summary>
-    private async Task<int> ApplyOnePassAsync(
+    private async Task<(int ExitCode, string? Error)> ApplyOnePassAsync(
         string                 ffmpegPath,
         string                 inputFile,
         string                 tmpFile,
@@ -847,7 +829,7 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
     /// For surround+stereo, the stereo downmix filter chain is:
     ///   pan=stereo|…,loudnorm=I=…:measured_I=…:linear=true:…
     /// </summary>
-    private async Task<int> ApplyTwoPassAsync(
+    private async Task<(int ExitCode, string? Error)> ApplyTwoPassAsync(
         string                 ffmpegPath,
         string                 inputFile,
         string                 tmpFile,
@@ -892,18 +874,16 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
         return await RunFfmpegAsync(ffmpegPath, args, log, ct);
     }
 
-    // How many trailing stderr lines to keep for the step log when ffmpeg fails.
-    internal const int StderrTailLines = 40;
-
     /// <summary>
-    /// Launches an ffmpeg process, streams stdout and stderr to the console, and returns exit code.
+    /// Launches an ffmpeg process, streams stdout and stderr to the console, and returns the exit
+    /// code plus, on failure, the reason ffmpeg gave.
     /// Both streams are forwarded verbatim — ffmpeg writes progress to stderr and it should
     /// be visible in the terminal so the operator can monitor encoding in real-time.
     ///
-    /// The console isn't persisted, though, so we also keep the last few non-progress stderr
-    /// lines in a ring buffer and write them to the step log on a non-zero exit. 
+    /// The console isn't persisted, though, so StderrTail also keeps the last few non-progress
+    /// lines and writes them to the step log on a non-zero exit.
     /// </summary>
-    private async Task<int> RunFfmpegAsync(string ffmpegPath, string args, ILogSink log, CancellationToken ct)
+    private async Task<(int ExitCode, string? Error)> RunFfmpegAsync(string ffmpegPath, string args, ILogSink log, CancellationToken ct)
     {
         log.Info($"[normalize]   cmd: {ffmpegPath} {args}");
 
@@ -915,7 +895,7 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
             WorkingDirectory       = "/"
         };
 
-        var stderrTail = new StderrTail();
+        var stderrTail = new StderrTail(IsFfmpegProgressLine);
 
         using var proc = new Process { StartInfo = psi };
         proc.OutputDataReceived += (_, e) => { if (e.Data is not null) Console.WriteLine(e.Data); };
@@ -936,43 +916,10 @@ public class NativeNormalizeRunner(IDiscordNotifier discord) : INormalizeRunner
         // Flush any buffered output before returning, same as NativeHandbrakeRunner.
         proc.WaitForExit();
 
-        if (proc.ExitCode != 0)
-            stderrTail.LogTo(log);
+        if (proc.ExitCode == 0) return (0, null);
 
-        return proc.ExitCode;
-    }
-
-    /// <summary>
-    /// Ring buffer of the last <see cref="StderrTailLines"/> non-progress ffmpeg stderr lines,
-    /// shared by the measure and apply passes so both report failures the same way.
-    ///
-    /// Implemented as a Queue capped at a fixed size: enqueue the new line, dequeue the
-    /// oldest once full. No lock is needed: Process raises ErrorDataReceived one event at a
-    /// time per stream, and callers only read the buffer after the no-arg WaitForExit(),
-    /// which guarantees every event has been delivered.
-    ///
-    /// Nested + internal so the tests can construct it directly; it isn't useful outside this runner.
-    /// </summary>
-    internal sealed class StderrTail
-    {
-        private readonly Queue<string> _lines = new(StderrTailLines);
-
-        public IReadOnlyCollection<string> Lines => _lines;
-
-        public void Add(string line)
-        {
-            if (IsFfmpegProgressLine(line)) return;
-            if (_lines.Count == StderrTailLines) _lines.Dequeue();
-            _lines.Enqueue(line);
-        }
-
-        public void LogTo(ILogSink log)
-        {
-            if (_lines.Count == 0) return;
-            log.Error("[normalize]   ffmpeg stderr (tail):");
-            foreach (var line in _lines)
-                log.Error($"[normalize]     {line}");
-        }
+        stderrTail.LogTo(log, "normalize", "ffmpeg");
+        return (proc.ExitCode, stderrTail.Reason);
     }
 
     /// <summary>

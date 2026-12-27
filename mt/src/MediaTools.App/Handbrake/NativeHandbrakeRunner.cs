@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using MediaTools.App.FileSystem;
+using MediaTools.App.Processes;
 using MediaTools.Domain.FileMapping;
 using MediaTools.Domain.Models;
 using MediaTools.Infrastructure.Logging;
@@ -27,6 +28,11 @@ namespace MediaTools.App.Handbrake;
 ///   - Audio:           copy AAC/AC3/EAC3/DTS tracks; fallback-encode others to AAC
 ///   - Subtitles:       all embedded tracks, plus an external Subs/&lt;stem&gt;[.en].srt if present
 ///                      (soft, English, not default). See BuildHandBrakeArgs.
+///
+/// Temporary output:
+///   HandBrakeCLI writes to a "_tmp_" file (see TempFileName), which is renamed to the real
+///   name only after a successful encode. A stopped run therefore can't leave a partial file that a
+///   resumed run would mistake for a finished one. NativeNormalizeRunner does the same.
 ///
 /// Progress is reported after each file completes (or fails), and once at the start
 /// with all files as "pending" so the dashboard can show the total file count immediately.
@@ -157,7 +163,11 @@ public class NativeHandbrakeRunner(
             catch (Exception ex)
             {
                 log.Error($"[handbrake]   Cannot create output directory {outDir}: {ex.Message}");
-                jobs[i] = jobs[i] with { Status = StepStatus.Failed, CompletedAt = DateTime.UtcNow, ExitCode = 1 };
+                jobs[i] = jobs[i] with
+                {
+                    Status = StepStatus.Failed, CompletedAt = DateTime.UtcNow, ExitCode = 1,
+                    Error  = $"Cannot create output directory: {ex.Message}"
+                };
                 ReportProgress(onProgress, jobs, currentFile: null);
                 failedCount++;
                 continue;
@@ -172,7 +182,11 @@ public class NativeHandbrakeRunner(
             {
                 log.Error($"[handbrake]   ✗ Subtitle path contains a comma (from a folder name): {srtToEmbed}");
                 log.Error("[handbrake]     HandBrake's --srt-file treats commas as a list separator. Rename the folder and re-run.");
-                jobs[i] = jobs[i] with { Status = StepStatus.Failed, CompletedAt = DateTime.UtcNow, ExitCode = 1 };
+                jobs[i] = jobs[i] with
+                {
+                    Status = StepStatus.Failed, CompletedAt = DateTime.UtcNow, ExitCode = 1,
+                    Error  = "A folder in the subtitle path contains a comma. Rename the folder."
+                };
                 ReportProgress(onProgress, jobs, currentFile: null);
                 failedCount++;
                 await discord.NotifyAsync(
@@ -184,18 +198,35 @@ public class NativeHandbrakeRunner(
             }
 
             // ── Run HandBrakeCLI ──────────────────────────────────────────────
+            var tmpFile = TempFileName.For(job.OutputPath);
             int rc;
+            string? error;
             try
             {
-                rc = await EncodeFileAsync(hbPath, job.InputPath, job.OutputPath, srtToEmbed, options, log, ct);
+                (rc, error) = await EncodeFileAsync(hbPath, job.InputPath, tmpFile, srtToEmbed, options, log, ct);
             }
             catch (OperationCanceledException)
             {
+                TryDeletePartialOutput(tmpFile, log);
+
                 // Mark the in-progress file as Cancelled before the exception propagates
                 // so onProgress carries an accurate file list to the manifest.
                 jobs[i] = jobs[i] with { Status = StepStatus.Cancelled, CompletedAt = DateTime.UtcNow };
                 ReportProgress(onProgress, jobs, currentFile: null);
                 throw;
+            }
+
+            if (rc == 0)
+            {
+                try
+                {
+                    File.Move(tmpFile, job.OutputPath, overwrite: true);
+                }
+                catch (Exception ex)
+                {
+                    log.Error($"[handbrake]   Failed to finalize output: {ex.Message}");
+                    (rc, error) = (1, $"Failed to finalize output: {ex.Message}");
+                }
             }
 
             var completedAt = DateTime.UtcNow;
@@ -205,7 +236,12 @@ public class NativeHandbrakeRunner(
 
                 // Update status and persist to manifest before notifying Discord.
                 // This ensures the run state is always accurate even if the notification fails.
-                jobs[i] = jobs[i] with { Status = StepStatus.Complete, CompletedAt = completedAt, ExitCode = 0 };
+                jobs[i] = jobs[i] with
+                {
+                    Status      = StepStatus.Complete, CompletedAt = completedAt, ExitCode = 0,
+                    InputBytes  = TryGetSize(job.InputPath),
+                    OutputBytes = TryGetSize(job.OutputPath)
+                };
                 createdCount++;
                 ReportProgress(onProgress, jobs, currentFile: null);
 
@@ -224,16 +260,17 @@ public class NativeHandbrakeRunner(
                 log.Error($"[handbrake]   ✗ Failed (exit {rc}): {fileName}");
 
                 // Remove partial output to avoid leaving a corrupt file in staging
-                TryDeletePartialOutput(job.OutputPath, log);
+                TryDeletePartialOutput(tmpFile, log);
 
                 // Update status and persist before notifying Discord (same reason as above).
-                jobs[i] = jobs[i] with { Status = StepStatus.Failed, CompletedAt = completedAt, ExitCode = rc };
+                jobs[i] = jobs[i] with { Status = StepStatus.Failed, CompletedAt = completedAt, ExitCode = rc, Error = error };
                 failedCount++;
                 ReportProgress(onProgress, jobs, currentFile: null);
 
                 await discord.NotifyAsync(
                     $"❌ HandBrake: Failed to process file ({i + 1}/{jobs.Count})",
-                    $"Target: {target} | run_id={run.RunId}\nFailed file: {fileName}",
+                    $"Target: {target} | run_id={run.RunId}\nFailed file: {fileName}" +
+                    (error is null ? "" : $"\nReason: {error}"),
                     run.LogFile, ct);
             }
         }
@@ -369,7 +406,10 @@ public class NativeHandbrakeRunner(
 
     // ─── Encoding ─────────────────────────────────────────────────────────────
 
-    private async Task<int> EncodeFileAsync(
+    /// <summary>
+    /// Runs HandBrakeCLI for one file. Returns its exit code and, on failure, the reason it gave.
+    /// </summary>
+    private async Task<(int ExitCode, string? Error)> EncodeFileAsync(
         string                 hbPath,
         string                 inputPath,
         string                 outputPath,
@@ -390,6 +430,7 @@ public class NativeHandbrakeRunner(
         };
 
         using var process = new Process { StartInfo = psi };
+        var stderrTail = new StderrTail();
 
         // HandBrakeCLI writes encoding progress to stdout and diagnostic info to stderr.
         // We forward both to the console (same approach as the old script runners) so
@@ -405,6 +446,7 @@ public class NativeHandbrakeRunner(
         {
             if (e.Data is null) return;
             Console.Error.WriteLine(e.Data);
+            stderrTail.Add(e.Data);
         };
 
         process.Start();
@@ -423,7 +465,10 @@ public class NativeHandbrakeRunner(
 
         // Flush remaining buffered output before returning
         process.WaitForExit();
-        return process.ExitCode;
+        if (process.ExitCode == 0) return (0, null);
+
+        stderrTail.LogTo(log, "handbrake", "HandBrakeCLI");
+        return (process.ExitCode, stderrTail.Reason);
     }
 
     // ─── HandBrakeCLI argument construction ──────────────────────────────────
@@ -568,8 +613,15 @@ public class NativeHandbrakeRunner(
         return null;
     }
 
+    // Best-effort: a missing size must never fail a file that encoded successfully.
+    private static long? TryGetSize(string path)
+    {
+        try { return new FileInfo(path).Length; }
+        catch (Exception) { return null; }
+    }
+
     /// <summary>
-    /// Best-effort cleanup of a partially-written output file after encode failure.
+    /// Best-effort cleanup of a partially-written output file after a failed or cancelled encode.
     /// Leaves a warning in the log if deletion fails but never throws.
     /// </summary>
     private static void TryDeletePartialOutput(string outputPath, ILogSink log)
